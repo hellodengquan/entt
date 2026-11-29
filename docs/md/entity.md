@@ -1717,11 +1717,12 @@ This kind of views only allow to get the estimated number of elements they are
 going to return.<br/>
 Refer to the inline documentation for all the details.
 
-Storing aside views is not required as they are extremely cheap to construct. In
-fact, this is even discouraged when creating a view from a const registry. Since
-all storage are lazily initialized, they may not exist when the view is created.
-Thus, while perfectly usable, the view may contain pending references that are
-never reinitialized with the actual storage.
+Storing aside views is not required as they are extremely cheap to construct.
+A view returned by a registry is also _bound_ to it and resolves its pools
+lazily. Since all storage are lazily initialized, they may not exist when the
+view is created but they are picked up automatically as soon as they are.
+Therefore, an exclude pool created after the view still takes part in its
+filtering and a view whose required pools don't exist yet simply stays empty.
 
 Views share the way they are created by means of a registry:
 

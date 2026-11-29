@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <entt/core/type_info.hpp>
 #include <entt/entity/entity.hpp>
+#include <entt/entity/registry.hpp>
 #include <entt/entity/storage.hpp>
 #include <entt/entity/view.hpp>
 #include "../../common/value_type.h"
@@ -1694,4 +1695,43 @@ TEST(View, PipeWithPlaceholder) {
     pack = view | other;
 
     ASSERT_TRUE(pack.contains(entity));
+}
+
+TEST(View, BoundToRegistry) {
+    entt::registry registry{};
+
+    auto single = registry.view<int>();
+    auto filtered = registry.view<int, char>(entt::exclude<double>);
+
+    ASSERT_FALSE(single);
+    ASSERT_FALSE(filtered);
+
+    std::array<entt::entity, 3u> entity{};
+    registry.create(entity.begin(), entity.end());
+
+    registry.emplace<int>(entity[0u], 0);
+    registry.emplace<char>(entity[0u], 'c');
+
+    registry.emplace<int>(entity[1u], 1);
+    registry.emplace<char>(entity[1u], 'd');
+
+    registry.emplace<int>(entity[2u], 2);
+    registry.emplace<char>(entity[2u], 'e');
+    registry.emplace<double>(entity[2u], 2.);
+
+    // bound views resolve their pools lazily and the late exclude pool filters
+    ASSERT_TRUE(single);
+    ASSERT_TRUE(filtered);
+    ASSERT_EQ(single.size(), 3u);
+    ASSERT_EQ(std::distance(filtered.begin(), filtered.end()), 2);
+    ASSERT_FALSE(filtered.contains(entity[2u]));
+
+    // a packed view of two bound views stays bound to the registry
+    auto pack = single | filtered;
+    ASSERT_EQ(std::distance(pack.begin(), pack.end()), 2);
+    ASSERT_FALSE(pack.contains(entity[2u]));
+
+    registry.erase<double>(entity[2u]);
+    ASSERT_EQ(std::distance(pack.begin(), pack.end()), 3);
+    ASSERT_TRUE(pack.contains(entity[2u]));
 }

@@ -253,6 +253,30 @@ class basic_registry {
         }
     }
 
+    /*! @brief Type-erased resolver used by views to locate pools lazily. */
+    [[nodiscard]] static const void *resolve_view_storage(const void *owner, const id_type id) noexcept {
+        const auto &reg = *static_cast<const basic_registry *>(owner);
+
+        if(id == type_hash<entity_type>::value()) {
+            return static_cast<const base_type *>(&reg.entities);
+        }
+
+        return static_cast<const void *>(reg.storage(id));
+    }
+
+    /*! @brief Creates the opaque link used to bind a view to the registry. */
+    [[nodiscard]] internal::view_binding view_binding() const noexcept {
+        return {static_cast<const void *>(this), &basic_registry::resolve_view_storage};
+    }
+
+    /*! @brief Binds a freshly created view to the registry without creating pools. */
+    template<typename View, typename... Get, typename... Exclude>
+    void bind_view(View &view, type_list<Get...>, type_list<Exclude...>) const noexcept {
+        view.bind(view_binding(),
+                  stl::array<id_type, sizeof...(Get)>{type_hash<stl::remove_const_t<Get>>::value()...},
+                  stl::array<id_type, sizeof...(Exclude)>{type_hash<stl::remove_const_t<Exclude>>::value()...});
+    }
+
     void rebind() {
         entities.bind(*this);
 
@@ -1015,6 +1039,12 @@ public:
 
     /**
      * @brief Returns a view for the given elements.
+     *
+     * The returned view is bound to the registry and resolves its pools
+     * lazily. Therefore, pools created after the view, including the exclude
+     * ones, take part in its filtering as soon as they exist. A view whose
+     * required pools don't exist yet stays empty.
+     *
      * @tparam Type Type of element used to construct the view.
      * @tparam Other Other types of elements used to construct the view.
      * @tparam Exclude Types of elements used to filter the view.
@@ -1024,7 +1054,7 @@ public:
     [[nodiscard]] basic_view<get_t<storage_for_type<const Type>, storage_for_type<const Other>...>, exclude_t<storage_for_type<const Exclude>...>>
     view(exclude_t<Exclude...> = exclude_t{}) const {
         basic_view<get_t<storage_for_type<const Type>, storage_for_type<const Other>...>, exclude_t<storage_for_type<const Exclude>...>> elem{};
-        [&elem](const auto *...curr) { ((curr ? elem.storage(*curr) : void()), ...); }(assure<stl::remove_const_t<Exclude>>()..., assure<stl::remove_const_t<Other>>()..., assure<stl::remove_const_t<Type>>());
+        bind_view(elem, type_list<Type, Other...>{}, type_list<Exclude...>{});
         return elem;
     }
 
@@ -1032,7 +1062,9 @@ public:
     template<typename Type, typename... Other, typename... Exclude>
     [[nodiscard]] basic_view<get_t<storage_for_type<Type>, storage_for_type<Other>...>, exclude_t<storage_for_type<Exclude>...>>
     view(exclude_t<Exclude...> = exclude_t{}) {
-        return {assure<stl::remove_const_t<Type>>(), assure<stl::remove_const_t<Other>>()..., assure<stl::remove_const_t<Exclude>>()...};
+        basic_view<get_t<storage_for_type<Type>, storage_for_type<Other>...>, exclude_t<storage_for_type<Exclude>...>> elem{};
+        bind_view(elem, type_list<Type, Other...>{}, type_list<Exclude...>{});
+        return elem;
     }
 
     /**

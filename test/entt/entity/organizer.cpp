@@ -473,8 +473,9 @@ TEST_F(Organizer, Prepare) {
     ASSERT_FALSE(registry.ctx().contains<char>());
     ASSERT_TRUE(registry.ctx().contains<double>());
 
-    ASSERT_NE(std::as_const(registry).storage<int>(), nullptr);
-    ASSERT_NE(std::as_const(registry).storage<char>(), nullptr);
+    // views are bound lazily and don't create their pools during preparation
+    ASSERT_EQ(std::as_const(registry).storage<int>(), nullptr);
+    ASSERT_EQ(std::as_const(registry).storage<char>(), nullptr);
     ASSERT_EQ(std::as_const(registry).storage<double>(), nullptr);
 }
 

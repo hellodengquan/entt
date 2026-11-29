@@ -951,7 +951,11 @@ TEST_F(Registry, StableDestroy) {
 
     ASSERT_FALSE(registry.valid(entity[2u]));
     ASSERT_EQ(iview.size(), 0u);
-    ASSERT_EQ(icview.size_hint(), 0u);
+
+    // the in-place pool still contains tombstones, therefore its size_hint is
+    // an upper bound while the view itself no longer returns any entity
+    ASSERT_EQ(icview.begin(), icview.end());
+    ASSERT_EQ(std::distance(icview.begin(), icview.end()), 0);
 
     ASSERT_EQ(registry.storage<int>().size(), 0u);
     ASSERT_EQ(registry.storage<test::pointer_stable>().size(), 2u);
@@ -1874,17 +1878,18 @@ TEST_F(Registry, View) {
     auto mview = registry.view<int, char>();
     auto fview = registry.view<int>(entt::exclude<char>);
 
-    ASSERT_TRUE(mview);
-    ASSERT_TRUE(fview);
+    // views are bound lazily, therefore they don't create their pools yet
+    ASSERT_FALSE(mview);
+    ASSERT_FALSE(fview);
 
-    ASSERT_NE(std::as_const(registry).storage<int>(), nullptr);
-    ASSERT_NE(std::as_const(registry).storage<char>(), nullptr);
+    ASSERT_EQ(std::as_const(registry).storage<int>(), nullptr);
+    ASSERT_EQ(std::as_const(registry).storage<char>(), nullptr);
 
     iview = std::as_const(registry).view<int>();
     cview = std::as_const(registry).view<char>();
 
-    ASSERT_TRUE(iview);
-    ASSERT_TRUE(cview);
+    ASSERT_FALSE(iview);
+    ASSERT_FALSE(cview);
 
     registry.create(entity.begin(), entity.end());
 
@@ -1896,10 +1901,18 @@ TEST_F(Registry, View) {
     registry.emplace<int>(entity[2u], 0);
     registry.emplace<char>(entity[2u], 'c');
 
+    // the pools exist now and the bound views resolve them on first use
+    ASSERT_TRUE(iview);
+    ASSERT_TRUE(cview);
+    ASSERT_TRUE(mview);
+    ASSERT_TRUE(fview);
+
     ASSERT_EQ(iview.size(), 3u);
     ASSERT_EQ(cview.size(), 2u);
 
-    ASSERT_EQ(mview.size_hint(), 3u);
+    // the smallest pool drives the view from the start, hence the hint is
+    // already tight and doesn't change after an explicit refresh
+    ASSERT_EQ(mview.size_hint(), 2u);
     ASSERT_EQ(fview.size_hint(), 3u);
 
     mview.refresh();
@@ -1921,6 +1934,97 @@ TEST_F(Registry, View) {
     fview.each([&entity](auto entt, auto &&...) {
         ASSERT_EQ(entt, entity[1u]);
     });
+}
+
+TEST_F(Registry, LazyViewLateExcludePool) {
+    entt::registry registry{};
+    auto const &creg = registry;
+
+    // the exclude pool doesn't exist yet when the view is created
+    auto view = creg.view<int, char>(entt::exclude<double>);
+
+    ASSERT_EQ(creg.storage<double>(), nullptr);
+
+    std::array<entt::entity, 2u> entity{};
+    registry.create(entity.begin(), entity.end());
+
+    registry.emplace<int>(entity[0u], 0);
+    registry.emplace<char>(entity[0u], 'c');
+    registry.emplace<int>(entity[1u], 1);
+    registry.emplace<char>(entity[1u], 'd');
+
+    // the late exclude pool now takes part in the view filtering
+    registry.emplace<double>(entity[0u], 1.);
+
+    ASSERT_TRUE(view);
+    ASSERT_FALSE(view.contains(entity[0u]));
+    ASSERT_TRUE(view.contains(entity[1u]));
+    ASSERT_EQ(std::distance(view.begin(), view.end()), 1);
+    ASSERT_EQ(*view.begin(), entity[1u]);
+
+    // removing the freeze marker makes the entity re-enter the view
+    registry.erase<double>(entity[0u]);
+
+    ASSERT_TRUE(view.contains(entity[0u]));
+    ASSERT_TRUE(view.contains(entity[1u]));
+    ASSERT_EQ(std::distance(view.begin(), view.end()), 2);
+}
+
+TEST_F(Registry, LazyViewMissingRequiredPool) {
+    entt::registry registry{};
+    auto const &creg = registry;
+
+    auto view = creg.view<int, char>();
+
+    const auto entity = registry.create();
+    registry.emplace<int>(entity, 0);
+
+    // the missing required pool means no entity can act
+    ASSERT_FALSE(view);
+    ASSERT_FALSE(view.contains(entity));
+    ASSERT_EQ(view.begin(), view.end());
+    ASSERT_EQ(view.size_hint(), 0u);
+
+    registry.emplace<char>(entity, 'c');
+
+    // once every required pool exists, the entity enters the view
+    ASSERT_TRUE(view);
+    ASSERT_TRUE(view.contains(entity));
+    ASSERT_EQ(std::distance(view.begin(), view.end()), 1);
+}
+
+TEST_F(Registry, LazyViewSameFrameConsistency) {
+    entt::registry registry{};
+    auto view = registry.view<int, char>(entt::exclude<double>);
+
+    std::array<entt::entity, 4u> entity{};
+    registry.create(entity.begin(), entity.end());
+
+    for(std::size_t pos{}; pos < entity.size(); ++pos) {
+        registry.emplace<int>(entity[pos], static_cast<int>(pos));
+        registry.emplace<char>(entity[pos], static_cast<char>(pos));
+    }
+
+    registry.emplace<double>(entity[1u], 1.);
+    registry.emplace<double>(entity[3u], 3.);
+
+    const auto iterated = [&view]() {
+        std::vector<entt::entity> curr;
+        for(const auto entt: view) {
+            curr.push_back(entt);
+        }
+        return curr;
+    }();
+
+    // iteration and point queries agree on the current set of entities
+    for(const auto entt: entity) {
+        const auto found = std::find(iterated.cbegin(), iterated.cend(), entt) != iterated.cend();
+        ASSERT_EQ(found, view.contains(entt));
+    }
+
+    ASSERT_EQ(iterated.size(), 2u);
+    ASSERT_FALSE(view.contains(entity[1u]));
+    ASSERT_FALSE(view.contains(entity[3u]));
 }
 
 TEST_F(Registry, ExcludeOnlyView) {
@@ -1956,10 +2060,15 @@ TEST_F(Registry, CleanViewAfterRemoveAndClear) {
     entt::registry registry{};
     auto view = registry.view<int, char>();
 
+    // no required pool exists yet, therefore the bound view has no entities
+    ASSERT_FALSE(view);
+    ASSERT_EQ(view.size_hint(), 0u);
+
     const auto entity = registry.create();
     registry.emplace<int>(entity);
     registry.emplace<char>(entity);
 
+    ASSERT_TRUE(view);
     ASSERT_EQ(view.size_hint(), 1u);
 
     registry.erase<char>(entity);

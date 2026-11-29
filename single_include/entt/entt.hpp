@@ -25089,6 +25089,32 @@ const Type *view_placeholder() {
     return &placeholder;
 }
 
+/**
+ * @brief Resolves a storage within a registry by means of its type-erased
+ * identifier, without creating the storage itself if it doesn't exist yet.
+ *
+ * This function is instantiated by registries and used by views to keep their
+ * references to pools up to date, including those created after the views
+ * themselves.
+ *
+ * @param owner An opaque pointer to the registry the view is bound to.
+ * @param id Identifier of the storage to look for.
+ * @return A pointer to the storage if it exists, a null pointer otherwise.
+ */
+using view_resolver = const void *(*)(const void *owner, id_type id) noexcept;
+
+/**
+ * @brief Opaque link between a view and the registry it has been created from.
+ *
+ * A bound view resolves its pools lazily through the resolver, therefore pools
+ * created after the view (for example, the exclude pools of a level loaded at
+ * a later time) take part in the view filtering as soon as they exist.
+ */
+struct view_binding {
+    const void *owner{};
+    view_resolver resolve{};
+};
+
 [[nodiscard]] bool all_of(auto first, const auto last, const auto entt) noexcept {
     for(; (first != last) && (*first)->contains(entt); ++first) {}
     return first == last;
@@ -25113,6 +25139,12 @@ template<typename Result, typename View, typename Other, stl::size_t... GLhs, st
     [[maybe_unused]] const auto filter_or_placeholder = [placeholder = elem.placeholder](auto *value) { return (value == nullptr) ? placeholder : value; };
     elem.filter = {filter_or_placeholder(view.template storage<sizeof...(GLhs) + ELhs>())..., filter_or_placeholder(other.template storage<sizeof...(GRhs) + ERhs>())...};
     elem.refresh();
+
+    // views bound to the same registry stay bound as a whole
+    if(const auto &lhs = view.binding; lhs.resolve && (lhs.owner == other.binding.owner) && (lhs.resolve == other.binding.resolve)) {
+        elem.bind(lhs, {view.template id<GLhs>()..., other.template id<GRhs>()...}, {view.template id<sizeof...(GLhs) + ELhs>()..., other.template id<sizeof...(GRhs) + ERhs>()...});
+    }
+
     return elem;
 }
 
@@ -25269,6 +25301,9 @@ class basic_view;
  */
 template<cvref_unqualified Type, bool Checked, stl::size_t Get, stl::size_t Exclude>
 class basic_common_view {
+    template<typename, typename>
+    friend class basic_registry;
+
     template<typename Return, typename View, typename Other, stl::size_t... GLhs, stl::size_t... ELhs, stl::size_t... GRhs, stl::size_t... ERhs>
     friend Return internal::view_pack(const View &, const Other &, stl::index_sequence<GLhs...>, stl::index_sequence<ELhs...>, stl::index_sequence<GRhs...>, stl::index_sequence<ERhs...>);
 
@@ -25304,22 +25339,44 @@ protected:
         unchecked_refresh();
     }
 
+    /**
+     * @brief Binds a view to a registry and resolves its pools lazily from it.
+     * @param link Registry the view refers to, along with the pool resolver.
+     * @param gids Identifiers of the pools iterated by the view.
+     * @param eids Identifiers of the pools used to filter the view.
+     */
+    void bind(const internal::view_binding &link, stl::array<id_type, Get> gids, stl::array<id_type, Exclude> eids) noexcept {
+        binding = link;
+        get_ids = stl::move(gids);
+        exclude_ids = stl::move(eids);
+        sync();
+    }
+
+    /*! @brief Detaches a view from its registry, if bound. */
+    void unbind() noexcept {
+        binding = {};
+    }
+
     [[nodiscard]] const Type *pool_at(const stl::size_t pos) const noexcept {
+        sync();
         return pools[pos];
     }
 
     void pool_at(const stl::size_t pos, const Type *elem) noexcept {
         ENTT_ASSERT(elem != nullptr, "Unexpected element");
+        unbind();
         pools[pos] = elem;
         refresh();
     }
 
     [[nodiscard]] const Type *filter_at(const stl::size_t pos) const noexcept {
+        sync();
         return (filter[pos] == placeholder) ? nullptr : filter[pos];
     }
 
     void filter_at(const stl::size_t pos, const Type *elem) noexcept {
         ENTT_ASSERT(elem != nullptr, "Unexpected element");
+        unbind();
         filter[pos] = elem;
     }
 
@@ -25330,9 +25387,64 @@ protected:
     void use(const stl::size_t pos) noexcept {
         index = (index != Get) ? pos : Get;
     }
+
+    [[nodiscard]] id_type id_at(const stl::size_t pos) const noexcept {
+        return get_ids[pos];
+    }
+
+    [[nodiscard]] id_type exclude_id_at(const stl::size_t pos) const noexcept {
+        return exclude_ids[pos];
+    }
     /*! @endcond */
 
 public:
+    /*! @brief Opaque link to the registry the view is bound to, if any. */
+    internal::view_binding binding{};
+
+    /*! @brief Refreshes the references of a view bound to a registry. */
+    void sync() const noexcept {
+        if(binding.resolve) {
+            // lazy resolution only updates cached pointers, it doesn't change
+            // the observable state of a const view
+            auto &self = const_cast<basic_common_view &>(*this);
+
+            stl::array<const common_type *, Get> resolved{};
+            stl::array<const common_type *, Exclude> excluded{};
+
+            for(size_type pos{}; pos < Get; ++pos) {
+                resolved[pos] = static_cast<const common_type *>(binding.resolve(binding.owner, get_ids[pos]));
+            }
+
+            for(size_type pos{}; pos < Exclude; ++pos) {
+                excluded[pos] = static_cast<const common_type *>(binding.resolve(binding.owner, exclude_ids[pos]));
+
+                // a missing exclude pool is an empty filter
+                if(excluded[pos] == nullptr) {
+                    excluded[pos] = placeholder;
+                }
+            }
+
+            const auto non_null = [](const auto *curr) { return curr != nullptr; };
+            const bool complete = stl::all_of(resolved.begin(), resolved.end(), non_null);
+
+            // only re-pick the leading pool when a pool appeared or vanished,
+            // otherwise a choice made via refresh()/use() is preserved
+            const bool availability_changed = (complete != (index != Get))
+                                               || (complete && (resolved != self.pools));
+
+            self.pools = stl::move(resolved);
+            self.filter = stl::move(excluded);
+
+            if(complete) {
+                if(availability_changed) {
+                    self.unchecked_refresh();
+                }
+            } else {
+                self.index = Get;
+            }
+        }
+    }
+
     /*! @brief Common type among all storage types. */
     using common_type = Type;
     /*! @brief Underlying entity identifier. */
@@ -25346,6 +25458,8 @@ public:
 
     /*! @brief Updates the internal leading view if required. */
     void refresh() noexcept {
+        sync();
+
         size_type pos = static_cast<size_type>(index != Get) * Get;
         for(; pos < Get && pools[pos] != nullptr; ++pos) {}
 
@@ -25359,6 +25473,7 @@ public:
      * @return The leading storage of the view.
      */
     [[nodiscard]] const common_type *handle() const noexcept {
+        sync();
         return (index != Get) ? pools[index] : nullptr;
     }
 
@@ -25367,6 +25482,7 @@ public:
      * @return Estimated number of entities iterated by the view.
      */
     [[nodiscard]] size_type size_hint() const noexcept {
+        sync();
         return (index != Get) ? offset() : size_type{};
     }
 
@@ -25378,6 +25494,7 @@ public:
      * @return An iterator to the first entity of the view.
      */
     [[nodiscard]] iterator begin() const noexcept {
+        sync();
         return (index != Get) ? iterator{pools[index]->end() - static_cast<difference_type>(offset()), pools, filter, index} : iterator{};
     }
 
@@ -25386,6 +25503,7 @@ public:
      * @return An iterator to the entity following the last entity of the view.
      */
     [[nodiscard]] iterator end() const noexcept {
+        sync();
         return (index != Get) ? iterator{pools[index]->end(), pools, filter, index} : iterator{};
     }
 
@@ -25405,6 +25523,8 @@ public:
      * otherwise.
      */
     [[nodiscard]] entity_type back() const noexcept {
+        sync();
+
         if(index != Get) {
             auto it = pools[index]->rbegin();
             const auto last = it + static_cast<difference_type>(offset());
@@ -25430,6 +25550,7 @@ public:
      * @return True if the view is fully initialized, false otherwise.
      */
     [[nodiscard]] explicit operator bool() const noexcept {
+        sync();
         return (index != Get) && internal::fully_initialized(filter.begin(), filter.end(), placeholder);
     }
 
@@ -25439,6 +25560,7 @@ public:
      * @return True if the view contains the given entity, false otherwise.
      */
     [[nodiscard]] bool contains(const entity_type entt) const noexcept {
+        sync();
         return (index != Get)
                && internal::all_of(pools.begin(), pools.end(), entt)
                && internal::none_of(filter.begin(), filter.end(), entt)
@@ -25449,6 +25571,8 @@ private:
     stl::array<const common_type *, Get> pools{};
     stl::array<const common_type *, Exclude> filter{};
     const common_type *placeholder{internal::view_placeholder<common_type>()};
+    stl::array<id_type, Get> get_ids{};
+    stl::array<id_type, Exclude> exclude_ids{};
     size_type index{Get};
 };
 
@@ -25596,6 +25720,30 @@ public:
     }
 
     /**
+     * @brief Returns the identifier of the storage for a given element type.
+     * @tparam Type Type of element of which to return the identifier.
+     * @return The identifier of the storage for the given element type.
+     */
+    template<typename Type>
+    [[nodiscard]] id_type id() const noexcept {
+        return id<index_of<Type>>();
+    }
+
+    /**
+     * @brief Returns the identifier of the storage for a given index.
+     * @tparam Index Index of the storage of which to return the identifier.
+     * @return The identifier of the storage for the given index.
+     */
+    template<stl::size_t Index>
+    [[nodiscard]] id_type id() const noexcept {
+        if constexpr(Index < sizeof...(Get)) {
+            return base_type::id_at(Index);
+        } else {
+            return base_type::exclude_id_at(Index - sizeof...(Get));
+        }
+    }
+
+    /**
      * @brief Assigns a storage to a view.
      * @tparam Type Type of storage to assign to the view.
      * @param elem A storage to assign to the view.
@@ -25732,6 +25880,9 @@ public:
  */
 template<cvref_unqualified Type, deletion_policy Policy>
 class basic_storage_view {
+    template<typename, typename>
+    friend class basic_registry;
+
 protected:
     /*! @cond ENTT_INTERNAL */
     basic_storage_view() noexcept = default;
@@ -25740,9 +25891,42 @@ protected:
         : leading{value} {
         ENTT_ASSERT(leading->policy() == Policy, "Unexpected storage policy");
     }
+
+    /**
+     * @brief Binds a view to a registry and resolves its pool lazily from it.
+     * @param link Registry the view refers to, along with the pool resolver.
+     * @param gids Identifiers of the pool iterated by the view.
+     * @param eids Identifiers of the pools used to filter the view, if any.
+     */
+    void bind(const internal::view_binding &link, stl::array<id_type, 1u> gids, stl::array<id_type, 0u> eids = {}) noexcept {
+        binding = link;
+        get_id = gids[0u];
+        (void)eids;
+        sync();
+    }
+
+    /*! @brief Detaches a view from its registry, if bound. */
+    void unbind() noexcept {
+        binding = {};
+    }
+
+    [[nodiscard]] id_type id_at() const noexcept {
+        return get_id;
+    }
     /*! @endcond */
 
 public:
+    /*! @brief Opaque link to the registry the view is bound to, if any. */
+    internal::view_binding binding{};
+
+    /*! @brief Refreshes the reference of a view bound to a registry. */
+    void sync() const noexcept {
+        if(binding.resolve) {
+            const_cast<basic_storage_view *>(this)->leading =
+                static_cast<const common_type *>(binding.resolve(binding.owner, get_id));
+        }
+    }
+
     /*! @brief Common type among all storage types. */
     using common_type = Type;
     /*! @brief Underlying entity identifier. */
@@ -25761,6 +25945,7 @@ public:
      * @return The leading storage of the view.
      */
     [[nodiscard]] const common_type *handle() const noexcept {
+        sync();
         return leading;
     }
 
@@ -25770,6 +25955,8 @@ public:
      */
     [[nodiscard]] size_type size() const noexcept
     requires (Policy != deletion_policy::in_place) {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop) {
             return leading ? leading->size() : size_type{};
         } else {
@@ -25784,6 +25971,7 @@ public:
      */
     [[nodiscard]] size_type size_hint() const noexcept
     requires (Policy == deletion_policy::in_place) {
+        sync();
         return leading ? leading->size() : size_type{};
     }
 
@@ -25793,6 +25981,8 @@ public:
      */
     [[nodiscard]] bool empty() const noexcept
     requires (Policy != deletion_policy::in_place) {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop) {
             return !leading || leading->empty();
         } else {
@@ -25809,6 +25999,8 @@ public:
      * @return An iterator to the first entity of the view.
      */
     [[nodiscard]] iterator begin() const noexcept {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop) {
             return leading ? leading->begin() : iterator{};
         } else if constexpr(Policy == deletion_policy::swap_only) {
@@ -25824,6 +26016,8 @@ public:
      * @return An iterator to the entity following the last entity of the view.
      */
     [[nodiscard]] iterator end() const noexcept {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop || Policy == deletion_policy::swap_only) {
             return leading ? leading->end() : iterator{};
         } else {
@@ -25841,6 +26035,7 @@ public:
      */
     [[nodiscard]] reverse_iterator rbegin() const noexcept
     requires (Policy != deletion_policy::in_place) {
+        sync();
         return leading ? leading->rbegin() : reverse_iterator{};
     }
 
@@ -25852,6 +26047,8 @@ public:
      */
     [[nodiscard]] reverse_iterator rend() const noexcept
     requires (Policy != deletion_policy::in_place) {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop) {
             return leading ? leading->rend() : reverse_iterator{};
         } else {
@@ -25906,6 +26103,8 @@ public:
      * iterator otherwise.
      */
     [[nodiscard]] iterator find(const entity_type entt) const noexcept {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop) {
             return leading ? leading->find(entt) : iterator{};
         } else if constexpr(Policy == deletion_policy::swap_only) {
@@ -25921,6 +26120,7 @@ public:
      * @return True if the view is fully initialized, false otherwise.
      */
     [[nodiscard]] explicit operator bool() const noexcept {
+        sync();
         return (leading != nullptr);
     }
 
@@ -25930,6 +26130,8 @@ public:
      * @return True if the view contains the given entity, false otherwise.
      */
     [[nodiscard]] bool contains(const entity_type entt) const noexcept {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop || Policy == deletion_policy::in_place) {
             return leading && leading->contains(entt);
         } else {
@@ -25940,6 +26142,7 @@ public:
 
 private:
     const common_type *leading{};
+    id_type get_id{};
 };
 
 /**
@@ -26033,6 +26236,16 @@ public:
     }
 
     /**
+     * @brief Returns the identifier of the storage iterated by the view.
+     * @return The identifier of the storage iterated by the view.
+     */
+    template<stl::size_t Index = 0u>
+    [[nodiscard]] id_type id() const noexcept {
+        static_assert(Index == 0u, "Index out of bounds");
+        return base_type::id_at();
+    }
+
+    /**
      * @brief Assigns a storage to a view.
      * @param elem A storage to assign to the view.
      */
@@ -26048,6 +26261,7 @@ public:
     template<stl::size_t Index>
     void storage(Get &elem) noexcept {
         static_assert(Index == 0u, "Index out of bounds");
+        base_type::unbind();
         *this = basic_view{elem};
     }
 
@@ -48162,6 +48376,30 @@ class basic_registry {
         }
     }
 
+    /*! @brief Type-erased resolver used by views to locate pools lazily. */
+    [[nodiscard]] static const void *resolve_view_storage(const void *owner, const id_type id) noexcept {
+        const auto &reg = *static_cast<const basic_registry *>(owner);
+
+        if(id == type_hash<entity_type>::value()) {
+            return static_cast<const base_type *>(&reg.entities);
+        }
+
+        return static_cast<const void *>(reg.storage(id));
+    }
+
+    /*! @brief Creates the opaque link used to bind a view to the registry. */
+    [[nodiscard]] internal::view_binding view_binding() const noexcept {
+        return {static_cast<const void *>(this), &basic_registry::resolve_view_storage};
+    }
+
+    /*! @brief Binds a freshly created view to the registry without creating pools. */
+    template<typename View, typename... Get, typename... Exclude>
+    void bind_view(View &view, type_list<Get...>, type_list<Exclude...>) const noexcept {
+        view.bind(view_binding(),
+                  stl::array<id_type, sizeof...(Get)>{type_hash<stl::remove_const_t<Get>>::value()...},
+                  stl::array<id_type, sizeof...(Exclude)>{type_hash<stl::remove_const_t<Exclude>>::value()...});
+    }
+
     void rebind() {
         entities.bind(*this);
 
@@ -48933,7 +49171,7 @@ public:
     [[nodiscard]] basic_view<get_t<storage_for_type<const Type>, storage_for_type<const Other>...>, exclude_t<storage_for_type<const Exclude>...>>
     view(exclude_t<Exclude...> = exclude_t{}) const {
         basic_view<get_t<storage_for_type<const Type>, storage_for_type<const Other>...>, exclude_t<storage_for_type<const Exclude>...>> elem{};
-        [&elem](const auto *...curr) { ((curr ? elem.storage(*curr) : void()), ...); }(assure<stl::remove_const_t<Exclude>>()..., assure<stl::remove_const_t<Other>>()..., assure<stl::remove_const_t<Type>>());
+        bind_view(elem, type_list<Type, Other...>{}, type_list<Exclude...>{});
         return elem;
     }
 
@@ -48941,7 +49179,9 @@ public:
     template<typename Type, typename... Other, typename... Exclude>
     [[nodiscard]] basic_view<get_t<storage_for_type<Type>, storage_for_type<Other>...>, exclude_t<storage_for_type<Exclude>...>>
     view(exclude_t<Exclude...> = exclude_t{}) {
-        return {assure<stl::remove_const_t<Type>>(), assure<stl::remove_const_t<Other>>()..., assure<stl::remove_const_t<Exclude>>()...};
+        basic_view<get_t<storage_for_type<Type>, storage_for_type<Other>...>, exclude_t<storage_for_type<Exclude>...>> elem{};
+        bind_view(elem, type_list<Type, Other...>{}, type_list<Exclude...>{});
+        return elem;
     }
 
     /**
@@ -52322,6 +52562,32 @@ const Type *view_placeholder() {
     return &placeholder;
 }
 
+/**
+ * @brief Resolves a storage within a registry by means of its type-erased
+ * identifier, without creating the storage itself if it doesn't exist yet.
+ *
+ * This function is instantiated by registries and used by views to keep their
+ * references to pools up to date, including those created after the views
+ * themselves.
+ *
+ * @param owner An opaque pointer to the registry the view is bound to.
+ * @param id Identifier of the storage to look for.
+ * @return A pointer to the storage if it exists, a null pointer otherwise.
+ */
+using view_resolver = const void *(*)(const void *owner, id_type id) noexcept;
+
+/**
+ * @brief Opaque link between a view and the registry it has been created from.
+ *
+ * A bound view resolves its pools lazily through the resolver, therefore pools
+ * created after the view (for example, the exclude pools of a level loaded at
+ * a later time) take part in the view filtering as soon as they exist.
+ */
+struct view_binding {
+    const void *owner{};
+    view_resolver resolve{};
+};
+
 [[nodiscard]] bool all_of(auto first, const auto last, const auto entt) noexcept {
     for(; (first != last) && (*first)->contains(entt); ++first) {}
     return first == last;
@@ -52346,6 +52612,12 @@ template<typename Result, typename View, typename Other, stl::size_t... GLhs, st
     [[maybe_unused]] const auto filter_or_placeholder = [placeholder = elem.placeholder](auto *value) { return (value == nullptr) ? placeholder : value; };
     elem.filter = {filter_or_placeholder(view.template storage<sizeof...(GLhs) + ELhs>())..., filter_or_placeholder(other.template storage<sizeof...(GRhs) + ERhs>())...};
     elem.refresh();
+
+    // views bound to the same registry stay bound as a whole
+    if(const auto &lhs = view.binding; lhs.resolve && (lhs.owner == other.binding.owner) && (lhs.resolve == other.binding.resolve)) {
+        elem.bind(lhs, {view.template id<GLhs>()..., other.template id<GRhs>()...}, {view.template id<sizeof...(GLhs) + ELhs>()..., other.template id<sizeof...(GRhs) + ERhs>()...});
+    }
+
     return elem;
 }
 
@@ -52502,6 +52774,9 @@ class basic_view;
  */
 template<cvref_unqualified Type, bool Checked, stl::size_t Get, stl::size_t Exclude>
 class basic_common_view {
+    template<typename, typename>
+    friend class basic_registry;
+
     template<typename Return, typename View, typename Other, stl::size_t... GLhs, stl::size_t... ELhs, stl::size_t... GRhs, stl::size_t... ERhs>
     friend Return internal::view_pack(const View &, const Other &, stl::index_sequence<GLhs...>, stl::index_sequence<ELhs...>, stl::index_sequence<GRhs...>, stl::index_sequence<ERhs...>);
 
@@ -52537,22 +52812,44 @@ protected:
         unchecked_refresh();
     }
 
+    /**
+     * @brief Binds a view to a registry and resolves its pools lazily from it.
+     * @param link Registry the view refers to, along with the pool resolver.
+     * @param gids Identifiers of the pools iterated by the view.
+     * @param eids Identifiers of the pools used to filter the view.
+     */
+    void bind(const internal::view_binding &link, stl::array<id_type, Get> gids, stl::array<id_type, Exclude> eids) noexcept {
+        binding = link;
+        get_ids = stl::move(gids);
+        exclude_ids = stl::move(eids);
+        sync();
+    }
+
+    /*! @brief Detaches a view from its registry, if bound. */
+    void unbind() noexcept {
+        binding = {};
+    }
+
     [[nodiscard]] const Type *pool_at(const stl::size_t pos) const noexcept {
+        sync();
         return pools[pos];
     }
 
     void pool_at(const stl::size_t pos, const Type *elem) noexcept {
         ENTT_ASSERT(elem != nullptr, "Unexpected element");
+        unbind();
         pools[pos] = elem;
         refresh();
     }
 
     [[nodiscard]] const Type *filter_at(const stl::size_t pos) const noexcept {
+        sync();
         return (filter[pos] == placeholder) ? nullptr : filter[pos];
     }
 
     void filter_at(const stl::size_t pos, const Type *elem) noexcept {
         ENTT_ASSERT(elem != nullptr, "Unexpected element");
+        unbind();
         filter[pos] = elem;
     }
 
@@ -52563,9 +52860,64 @@ protected:
     void use(const stl::size_t pos) noexcept {
         index = (index != Get) ? pos : Get;
     }
+
+    [[nodiscard]] id_type id_at(const stl::size_t pos) const noexcept {
+        return get_ids[pos];
+    }
+
+    [[nodiscard]] id_type exclude_id_at(const stl::size_t pos) const noexcept {
+        return exclude_ids[pos];
+    }
     /*! @endcond */
 
 public:
+    /*! @brief Opaque link to the registry the view is bound to, if any. */
+    internal::view_binding binding{};
+
+    /*! @brief Refreshes the references of a view bound to a registry. */
+    void sync() const noexcept {
+        if(binding.resolve) {
+            // lazy resolution only updates cached pointers, it doesn't change
+            // the observable state of a const view
+            auto &self = const_cast<basic_common_view &>(*this);
+
+            stl::array<const common_type *, Get> resolved{};
+            stl::array<const common_type *, Exclude> excluded{};
+
+            for(size_type pos{}; pos < Get; ++pos) {
+                resolved[pos] = static_cast<const common_type *>(binding.resolve(binding.owner, get_ids[pos]));
+            }
+
+            for(size_type pos{}; pos < Exclude; ++pos) {
+                excluded[pos] = static_cast<const common_type *>(binding.resolve(binding.owner, exclude_ids[pos]));
+
+                // a missing exclude pool is an empty filter
+                if(excluded[pos] == nullptr) {
+                    excluded[pos] = placeholder;
+                }
+            }
+
+            const auto non_null = [](const auto *curr) { return curr != nullptr; };
+            const bool complete = stl::all_of(resolved.begin(), resolved.end(), non_null);
+
+            // only re-pick the leading pool when a pool appeared or vanished,
+            // otherwise a choice made via refresh()/use() is preserved
+            const bool availability_changed = (complete != (index != Get))
+                                               || (complete && (resolved != self.pools));
+
+            self.pools = stl::move(resolved);
+            self.filter = stl::move(excluded);
+
+            if(complete) {
+                if(availability_changed) {
+                    self.unchecked_refresh();
+                }
+            } else {
+                self.index = Get;
+            }
+        }
+    }
+
     /*! @brief Common type among all storage types. */
     using common_type = Type;
     /*! @brief Underlying entity identifier. */
@@ -52579,6 +52931,8 @@ public:
 
     /*! @brief Updates the internal leading view if required. */
     void refresh() noexcept {
+        sync();
+
         size_type pos = static_cast<size_type>(index != Get) * Get;
         for(; pos < Get && pools[pos] != nullptr; ++pos) {}
 
@@ -52592,6 +52946,7 @@ public:
      * @return The leading storage of the view.
      */
     [[nodiscard]] const common_type *handle() const noexcept {
+        sync();
         return (index != Get) ? pools[index] : nullptr;
     }
 
@@ -52600,6 +52955,7 @@ public:
      * @return Estimated number of entities iterated by the view.
      */
     [[nodiscard]] size_type size_hint() const noexcept {
+        sync();
         return (index != Get) ? offset() : size_type{};
     }
 
@@ -52611,6 +52967,7 @@ public:
      * @return An iterator to the first entity of the view.
      */
     [[nodiscard]] iterator begin() const noexcept {
+        sync();
         return (index != Get) ? iterator{pools[index]->end() - static_cast<difference_type>(offset()), pools, filter, index} : iterator{};
     }
 
@@ -52619,6 +52976,7 @@ public:
      * @return An iterator to the entity following the last entity of the view.
      */
     [[nodiscard]] iterator end() const noexcept {
+        sync();
         return (index != Get) ? iterator{pools[index]->end(), pools, filter, index} : iterator{};
     }
 
@@ -52638,6 +52996,8 @@ public:
      * otherwise.
      */
     [[nodiscard]] entity_type back() const noexcept {
+        sync();
+
         if(index != Get) {
             auto it = pools[index]->rbegin();
             const auto last = it + static_cast<difference_type>(offset());
@@ -52663,6 +53023,7 @@ public:
      * @return True if the view is fully initialized, false otherwise.
      */
     [[nodiscard]] explicit operator bool() const noexcept {
+        sync();
         return (index != Get) && internal::fully_initialized(filter.begin(), filter.end(), placeholder);
     }
 
@@ -52672,6 +53033,7 @@ public:
      * @return True if the view contains the given entity, false otherwise.
      */
     [[nodiscard]] bool contains(const entity_type entt) const noexcept {
+        sync();
         return (index != Get)
                && internal::all_of(pools.begin(), pools.end(), entt)
                && internal::none_of(filter.begin(), filter.end(), entt)
@@ -52682,6 +53044,8 @@ private:
     stl::array<const common_type *, Get> pools{};
     stl::array<const common_type *, Exclude> filter{};
     const common_type *placeholder{internal::view_placeholder<common_type>()};
+    stl::array<id_type, Get> get_ids{};
+    stl::array<id_type, Exclude> exclude_ids{};
     size_type index{Get};
 };
 
@@ -52829,6 +53193,30 @@ public:
     }
 
     /**
+     * @brief Returns the identifier of the storage for a given element type.
+     * @tparam Type Type of element of which to return the identifier.
+     * @return The identifier of the storage for the given element type.
+     */
+    template<typename Type>
+    [[nodiscard]] id_type id() const noexcept {
+        return id<index_of<Type>>();
+    }
+
+    /**
+     * @brief Returns the identifier of the storage for a given index.
+     * @tparam Index Index of the storage of which to return the identifier.
+     * @return The identifier of the storage for the given index.
+     */
+    template<stl::size_t Index>
+    [[nodiscard]] id_type id() const noexcept {
+        if constexpr(Index < sizeof...(Get)) {
+            return base_type::id_at(Index);
+        } else {
+            return base_type::exclude_id_at(Index - sizeof...(Get));
+        }
+    }
+
+    /**
      * @brief Assigns a storage to a view.
      * @tparam Type Type of storage to assign to the view.
      * @param elem A storage to assign to the view.
@@ -52965,6 +53353,9 @@ public:
  */
 template<cvref_unqualified Type, deletion_policy Policy>
 class basic_storage_view {
+    template<typename, typename>
+    friend class basic_registry;
+
 protected:
     /*! @cond ENTT_INTERNAL */
     basic_storage_view() noexcept = default;
@@ -52973,9 +53364,42 @@ protected:
         : leading{value} {
         ENTT_ASSERT(leading->policy() == Policy, "Unexpected storage policy");
     }
+
+    /**
+     * @brief Binds a view to a registry and resolves its pool lazily from it.
+     * @param link Registry the view refers to, along with the pool resolver.
+     * @param gids Identifiers of the pool iterated by the view.
+     * @param eids Identifiers of the pools used to filter the view, if any.
+     */
+    void bind(const internal::view_binding &link, stl::array<id_type, 1u> gids, stl::array<id_type, 0u> eids = {}) noexcept {
+        binding = link;
+        get_id = gids[0u];
+        (void)eids;
+        sync();
+    }
+
+    /*! @brief Detaches a view from its registry, if bound. */
+    void unbind() noexcept {
+        binding = {};
+    }
+
+    [[nodiscard]] id_type id_at() const noexcept {
+        return get_id;
+    }
     /*! @endcond */
 
 public:
+    /*! @brief Opaque link to the registry the view is bound to, if any. */
+    internal::view_binding binding{};
+
+    /*! @brief Refreshes the reference of a view bound to a registry. */
+    void sync() const noexcept {
+        if(binding.resolve) {
+            const_cast<basic_storage_view *>(this)->leading =
+                static_cast<const common_type *>(binding.resolve(binding.owner, get_id));
+        }
+    }
+
     /*! @brief Common type among all storage types. */
     using common_type = Type;
     /*! @brief Underlying entity identifier. */
@@ -52994,6 +53418,7 @@ public:
      * @return The leading storage of the view.
      */
     [[nodiscard]] const common_type *handle() const noexcept {
+        sync();
         return leading;
     }
 
@@ -53003,6 +53428,8 @@ public:
      */
     [[nodiscard]] size_type size() const noexcept
     requires (Policy != deletion_policy::in_place) {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop) {
             return leading ? leading->size() : size_type{};
         } else {
@@ -53017,6 +53444,7 @@ public:
      */
     [[nodiscard]] size_type size_hint() const noexcept
     requires (Policy == deletion_policy::in_place) {
+        sync();
         return leading ? leading->size() : size_type{};
     }
 
@@ -53026,6 +53454,8 @@ public:
      */
     [[nodiscard]] bool empty() const noexcept
     requires (Policy != deletion_policy::in_place) {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop) {
             return !leading || leading->empty();
         } else {
@@ -53042,6 +53472,8 @@ public:
      * @return An iterator to the first entity of the view.
      */
     [[nodiscard]] iterator begin() const noexcept {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop) {
             return leading ? leading->begin() : iterator{};
         } else if constexpr(Policy == deletion_policy::swap_only) {
@@ -53057,6 +53489,8 @@ public:
      * @return An iterator to the entity following the last entity of the view.
      */
     [[nodiscard]] iterator end() const noexcept {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop || Policy == deletion_policy::swap_only) {
             return leading ? leading->end() : iterator{};
         } else {
@@ -53074,6 +53508,7 @@ public:
      */
     [[nodiscard]] reverse_iterator rbegin() const noexcept
     requires (Policy != deletion_policy::in_place) {
+        sync();
         return leading ? leading->rbegin() : reverse_iterator{};
     }
 
@@ -53085,6 +53520,8 @@ public:
      */
     [[nodiscard]] reverse_iterator rend() const noexcept
     requires (Policy != deletion_policy::in_place) {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop) {
             return leading ? leading->rend() : reverse_iterator{};
         } else {
@@ -53139,6 +53576,8 @@ public:
      * iterator otherwise.
      */
     [[nodiscard]] iterator find(const entity_type entt) const noexcept {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop) {
             return leading ? leading->find(entt) : iterator{};
         } else if constexpr(Policy == deletion_policy::swap_only) {
@@ -53154,6 +53593,7 @@ public:
      * @return True if the view is fully initialized, false otherwise.
      */
     [[nodiscard]] explicit operator bool() const noexcept {
+        sync();
         return (leading != nullptr);
     }
 
@@ -53163,6 +53603,8 @@ public:
      * @return True if the view contains the given entity, false otherwise.
      */
     [[nodiscard]] bool contains(const entity_type entt) const noexcept {
+        sync();
+
         if constexpr(Policy == deletion_policy::swap_and_pop || Policy == deletion_policy::in_place) {
             return leading && leading->contains(entt);
         } else {
@@ -53173,6 +53615,7 @@ public:
 
 private:
     const common_type *leading{};
+    id_type get_id{};
 };
 
 /**
@@ -53266,6 +53709,16 @@ public:
     }
 
     /**
+     * @brief Returns the identifier of the storage iterated by the view.
+     * @return The identifier of the storage iterated by the view.
+     */
+    template<stl::size_t Index = 0u>
+    [[nodiscard]] id_type id() const noexcept {
+        static_assert(Index == 0u, "Index out of bounds");
+        return base_type::id_at();
+    }
+
+    /**
      * @brief Assigns a storage to a view.
      * @param elem A storage to assign to the view.
      */
@@ -53281,6 +53734,7 @@ public:
     template<stl::size_t Index>
     void storage(Get &elem) noexcept {
         static_assert(Index == 0u, "Index out of bounds");
+        base_type::unbind();
         *this = basic_view{elem};
     }
 
