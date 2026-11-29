@@ -82,7 +82,10 @@ public:
      * @param other The instance to copy from.
      */
     sigh(const sigh &other)
-        : calls{other.calls} {}
+        : calls{other.calls},
+          tombstones{other.tombstones} {
+        compact();
+    }
 
     /**
      * @brief Allocator-extended copy constructor.
@@ -90,14 +93,22 @@ public:
      * @param allocator The allocator to use.
      */
     sigh(const sigh &other, const allocator_type &allocator)
-        : calls{other.calls, allocator} {}
+        : calls{other.calls, allocator},
+          tombstones{other.tombstones} {
+        compact();
+    }
 
     /**
      * @brief Move constructor.
      * @param other The instance to move from.
      */
     sigh(sigh &&other) noexcept
-        : calls{stl::move(other.calls)} {}
+        : calls{stl::move(other.calls)},
+          tombstones{other.tombstones} {
+        compact();
+        other.depth = 0u;
+        other.tombstones = 0u;
+    }
 
     /**
      * @brief Allocator-extended move constructor.
@@ -105,7 +116,12 @@ public:
      * @param allocator The allocator to use.
      */
     sigh(sigh &&other, const allocator_type &allocator)
-        : calls{stl::move(other.calls), allocator} {}
+        : calls{stl::move(other.calls), allocator},
+          tombstones{other.tombstones} {
+        compact();
+        other.depth = 0u;
+        other.tombstones = 0u;
+    }
 
     /*! @brief Default destructor. */
     ~sigh() = default;
@@ -117,6 +133,8 @@ public:
      */
     sigh &operator=(const sigh &other) {
         calls = other.calls;
+        tombstones = other.tombstones;
+        compact();
         return *this;
     }
 
@@ -137,6 +155,7 @@ public:
     void swap(sigh &other) noexcept {
         using stl::swap;
         swap(calls, other.calls);
+        swap(tombstones, other.tombstones);
     }
 
     /**
@@ -152,7 +171,7 @@ public:
      * @return Number of listeners currently connected.
      */
     [[nodiscard]] size_type size() const noexcept {
-        return calls.size();
+        return calls.size() - tombstones;
     }
 
     /**
@@ -160,19 +179,27 @@ public:
      * @return True if the signal has no listeners connected, false otherwise.
      */
     [[nodiscard]] bool empty() const noexcept {
-        return calls.empty();
+        return calls.size() == tombstones;
     }
 
     /**
      * @brief Triggers a signal.
      *
-     * All the listeners are notified. Order isn't guaranteed.
+     * All the listeners are notified. Order isn't guaranteed.<br/>
+     * Listeners disconnected during a notification do not receive it (unless
+     * already invoked), while listeners connected during a notification are
+     * notified starting from the next one.
      *
      * @param args Arguments to use to invoke listeners.
      */
     void publish(Args... args) const {
-        for(auto pos = calls.size(); pos; --pos) {
-            calls[pos - 1u](args...);
+        const auto baseline = calls.size();
+        const dispatch_guard guard{this};
+
+        for(auto pos = baseline; pos; --pos) {
+            if(const auto call = calls[pos - 1u]; call) {
+                call(args...);
+            }
         }
     }
 
@@ -192,9 +219,18 @@ public:
      */
     template<typename Func>
     void collect(Func func, Args... args) const {
-        for(auto pos = calls.size(); pos; --pos) {
+        const auto baseline = calls.size();
+        const dispatch_guard guard{this};
+
+        for(auto pos = baseline; pos; --pos) {
+            const auto call = calls[pos - 1u];
+
+            if(!call) {
+                continue;
+            }
+
             if constexpr(stl::is_void_v<Ret> || !stl::is_invocable_v<Func, Ret>) {
-                calls[pos - 1u](args...);
+                call(args...);
 
                 if constexpr(stl::is_invocable_r_v<bool, Func>) {
                     if(func()) {
@@ -204,17 +240,62 @@ public:
                     func();
                 }
             } else if constexpr(stl::is_invocable_r_v<bool, Func, Ret>) {
-                if(func(calls[pos - 1u](args...))) {
+                if(func(call(args...))) {
                     break;
                 }
             } else {
-                func(calls[pos - 1u](args...));
+                func(call(args...));
             }
         }
     }
 
 private:
-    container_type calls;
+    struct dispatch_guard {
+        explicit dispatch_guard(const sigh *self) noexcept
+            : owner{self} {
+            ++owner->depth;
+        }
+
+        dispatch_guard(const dispatch_guard &) = delete;
+        dispatch_guard &operator=(const dispatch_guard &) = delete;
+
+        ~dispatch_guard() {
+            if(--owner->depth == 0u) {
+                owner->compact();
+            }
+        }
+
+    private:
+        const sigh *owner;
+    };
+
+    void compact() const {
+        if(tombstones == 0u) {
+            return;
+        }
+
+        size_type pos{}, live{};
+
+        for(const auto len = calls.size(); pos < len; ++pos) {
+            if(auto &elem = calls[pos]; elem) {
+                if(pos != live) {
+                    calls[live] = stl::move(elem);
+                }
+
+                ++live;
+            }
+        }
+
+        while(calls.size() > live) {
+            calls.pop_back();
+        }
+
+        tombstones = 0u;
+    }
+
+    mutable container_type calls;
+    mutable size_type depth{};
+    mutable size_type tombstones{};
 };
 
 /**
@@ -375,10 +456,14 @@ class sink<sigh<Ret(Args...), Allocator>> {
         auto &ref = signal_or_assert();
 
         for(auto pos = ref.calls.size(); pos; --pos) {
-            if(auto &elem = ref.calls[pos - 1u]; callback(elem)) {
-                elem = stl::move(ref.calls.back());
-                ref.calls.pop_back();
+            if(auto &elem = ref.calls[pos - 1u]; elem && callback(elem)) {
+                elem.reset();
+                ++ref.tombstones;
             }
+        }
+
+        if(ref.depth == 0u) {
+            ref.compact();
         }
     }
 
@@ -404,7 +489,7 @@ public:
      * @return True if the sink has no listeners connected, false otherwise.
      */
     [[nodiscard]] bool empty() const noexcept {
-        return signal_or_assert().calls.empty();
+        return signal_or_assert().empty();
     }
 
     /**
@@ -540,7 +625,19 @@ public:
 
     /*! @brief Disconnects all the listeners from a signal. */
     void disconnect() {
-        signal_or_assert().calls.clear();
+        auto &ref = signal_or_assert();
+
+        if(ref.depth == 0u) {
+            ref.calls.clear();
+            ref.tombstones = 0u;
+        } else {
+            for(auto &elem: ref.calls) {
+                if(elem) {
+                    elem.reset();
+                    ++ref.tombstones;
+                }
+            }
+        }
     }
 
     /**

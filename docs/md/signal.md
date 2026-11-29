@@ -334,6 +334,18 @@ member function:
 signal.publish(42, 'c');
 ```
 
+Listeners are free to connect and disconnect other listeners while a signal is
+being published, for example from within the body of a callback:
+
+* A listener that gets disconnected during a notification stops receiving it
+  immediately, even if it hasn't been invoked yet.
+* A listener that gets connected during a notification doesn't take part in it
+  and starts receiving notifications from the next one.
+* A listener that is disconnected and reconnected during a notification is
+  treated as a brand new subscription, again effective from the next one.
+* A notification triggered from within a listener has its own set of
+  participants, independent of the one currently in progress.
+
 To collect data, the `collect` member function is used instead:
 
 ```cpp

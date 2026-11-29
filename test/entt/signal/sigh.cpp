@@ -552,3 +552,202 @@ TEST(SigH, CustomAllocator) {
     ASSERT_TRUE(copy.empty());
     ASSERT_TRUE(move.empty());
 }
+
+namespace {
+
+using int_signal = entt::sigh<void(int &)>;
+using int_sink = entt::sink<int_signal>;
+
+struct counting_listener {
+    int *count{};
+    int_sink *sink{};
+    counting_listener *remove{};
+
+    void on(int &iv) {
+        ++iv;
+        ++(*count);
+
+        if(remove != nullptr) {
+            auto *target = remove;
+            remove = nullptr;
+            sink->disconnect(target);
+        }
+    }
+};
+
+struct reconnecting_listener {
+    int *count{};
+    int_sink *sink{};
+
+    void on(int &iv) {
+        ++iv;
+        ++(*count);
+
+        sink->disconnect(this);
+        sink->connect<&reconnecting_listener::on>(*this);
+    }
+};
+
+struct clearing_listener {
+    int *count{};
+    int_sink *sink{};
+
+    void on(int &iv) {
+        ++iv;
+        ++(*count);
+
+        sink->disconnect();
+    }
+};
+
+struct nested_listener {
+    int *count{};
+    int_signal *signal{};
+    int_sink *sink{};
+    counting_listener *late{};
+    bool armed{true};
+
+    void on(int &iv) {
+        ++iv;
+        ++(*count);
+
+        if(armed) {
+            armed = false;
+            sink->connect<&counting_listener::on>(*late);
+            signal->publish(iv);
+        }
+    }
+};
+
+} // namespace
+
+TEST(SigH, DisconnectDuringPublish) {
+    int_signal sigh;
+    int_sink sink{sigh};
+    int value{};
+    int first{};
+    int second{};
+    int third{};
+
+    counting_listener l1{&first};
+    counting_listener l2{&second};
+    counting_listener l3{&third, &sink, &l1};
+
+    sink.connect<&counting_listener::on>(l1);
+    sink.connect<&counting_listener::on>(l2);
+    sink.connect<&counting_listener::on>(l3);
+
+    ASSERT_EQ(sigh.size(), 3u);
+
+    // listeners are notified in reverse connection order: l3, l2, l1
+    sigh.publish(value);
+
+    ASSERT_EQ(value, 2);
+    ASSERT_EQ(third, 1);
+    ASSERT_EQ(second, 1);
+    // l3 removes l1 before it gets its turn
+    ASSERT_EQ(first, 0);
+    ASSERT_EQ(sigh.size(), 2u);
+
+    sigh.publish(value);
+
+    ASSERT_EQ(value, 4);
+    ASSERT_EQ(third, 2);
+    ASSERT_EQ(second, 2);
+    ASSERT_EQ(first, 0);
+    ASSERT_EQ(sigh.size(), 2u);
+}
+
+TEST(SigH, ReconnectDuringPublish) {
+    int_signal sigh;
+    int_sink sink{sigh};
+    int value{};
+    int count{};
+    int other{};
+
+    reconnecting_listener listener{&count, &sink};
+    counting_listener l2{&other};
+
+    sink.connect<&reconnecting_listener::on>(listener);
+    sink.connect<&counting_listener::on>(l2);
+
+    // the reconnection is a brand new subscription, effective next time only
+    sigh.publish(value);
+
+    ASSERT_EQ(value, 2);
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(other, 1);
+    ASSERT_EQ(sigh.size(), 2u);
+
+    sigh.publish(value);
+
+    ASSERT_EQ(value, 4);
+    ASSERT_EQ(count, 2);
+    ASSERT_EQ(other, 2);
+    ASSERT_EQ(sigh.size(), 2u);
+}
+
+TEST(SigH, DisconnectAllDuringPublish) {
+    int_signal sigh;
+    int_sink sink{sigh};
+    int value{};
+    int first{};
+    int second{};
+    int last{};
+
+    counting_listener l1{&first};
+    counting_listener l2{&second};
+    clearing_listener l3{&last, &sink};
+
+    sink.connect<&counting_listener::on>(l1);
+    sink.connect<&counting_listener::on>(l2);
+    sink.connect<&clearing_listener::on>(l3);
+
+    // l3 is notified first and wipes out all the other listeners
+    sigh.publish(value);
+
+    ASSERT_EQ(value, 1);
+    ASSERT_EQ(last, 1);
+    ASSERT_EQ(second, 0);
+    ASSERT_EQ(first, 0);
+    ASSERT_TRUE(sigh.empty());
+    ASSERT_EQ(sigh.size(), 0u);
+
+    sigh.publish(value);
+
+    ASSERT_EQ(value, 1);
+    ASSERT_EQ(last, 1);
+}
+
+TEST(SigH, NestedPublish) {
+    int_signal sigh;
+    int_sink sink{sigh};
+    int value{};
+    int nested{};
+    int other{};
+    int late{};
+
+    counting_listener l_other{&other};
+    counting_listener l_late{&late};
+    nested_listener l_nested{&nested, &sigh, &sink, &l_late};
+
+    sink.connect<&counting_listener::on>(l_other);
+    sink.connect<&nested_listener::on>(l_nested);
+
+    // the nested hit has its own baseline: l_late joins it but not the outer
+    sigh.publish(value);
+
+    ASSERT_EQ(value, 5);
+    ASSERT_EQ(nested, 2);
+    ASSERT_EQ(other, 2);
+    ASSERT_EQ(late, 1);
+    ASSERT_EQ(sigh.size(), 3u);
+
+    sigh.publish(value);
+
+    ASSERT_EQ(value, 8);
+    ASSERT_EQ(nested, 3);
+    ASSERT_EQ(other, 3);
+    ASSERT_EQ(late, 2);
+    ASSERT_EQ(sigh.size(), 3u);
+}
