@@ -1420,6 +1420,109 @@ TEST_F(Registry, StableErase) {
     ASSERT_EQ(registry.storage<double>().size(), 1u);
 }
 
+TEST_F(Registry, ResolveEffectsDuringIteration) {
+    entt::registry registry{};
+
+    constexpr std::size_t size = 8u;
+    std::array<entt::entity, size> entity{};
+    std::array<std::size_t, size> resolved{};
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        entity[pos] = registry.create();
+        registry.emplace<int>(entity[pos], static_cast<int>(pos));
+    }
+
+    // the effect currently returned by the iterator is erased on the spot,
+    // every effect is resolved exactly once and the entity stays valid
+    for(auto [entt, effect]: registry.view<int>().each()) {
+        ++resolved[static_cast<std::size_t>(effect)];
+
+        if((effect % 2) == 0) {
+            registry.erase<int>(entt);
+        }
+    }
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        ASSERT_EQ(resolved[pos], 1u);
+        ASSERT_TRUE(registry.valid(entity[pos]));
+        ASSERT_EQ(registry.all_of<int>(entity[pos]), (pos % 2u) != 0u);
+
+        if(registry.all_of<int>(entity[pos])) {
+            ASSERT_EQ(registry.get<int>(entity[pos]), static_cast<int>(pos));
+            ASSERT_EQ(registry.storage<int>().data()[registry.storage<int>().index(entity[pos])], entity[pos]);
+        }
+    }
+
+    ASSERT_EQ(registry.storage<int>().size(), size / 2u);
+}
+
+TEST_F(Registry, ResolveEffectsBetweenIterations) {
+    entt::registry registry{};
+
+    constexpr std::size_t size = 8u;
+    constexpr std::size_t fresh = 2u;
+    std::array<entt::entity, size> entity{};
+    std::array<std::size_t, size> resolved{};
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        entity[pos] = registry.create();
+        registry.emplace<test::pointer_stable>(entity[pos], static_cast<int>(pos));
+    }
+
+    // stable storage keeps pointers stable across the sweep
+    auto *kept = &registry.get<test::pointer_stable>(entity[1u]);
+
+    for(auto [entt, effect]: registry.view<test::pointer_stable>().each()) {
+        const auto value = static_cast<std::size_t>(static_cast<int>(effect));
+        ++resolved[value];
+
+        if((value % 2u) == 0u) {
+            registry.erase<test::pointer_stable>(entt);
+        }
+    }
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        ASSERT_EQ(resolved[pos], 1u);
+        ASSERT_TRUE(registry.valid(entity[pos]));
+        ASSERT_EQ(registry.all_of<test::pointer_stable>(entity[pos]), (pos % 2u) != 0u);
+
+        if(registry.all_of<test::pointer_stable>(entity[pos])) {
+            ASSERT_EQ(static_cast<std::size_t>(static_cast<int>(registry.get<test::pointer_stable>(entity[pos]))), pos);
+        }
+    }
+
+    ASSERT_EQ(kept, &registry.get<test::pointer_stable>(entity[1u]));
+    ASSERT_EQ(static_cast<std::size_t>(static_cast<int>(*kept)), 1u);
+
+    // erased effects leave holes, added effects may fill them. Their position
+    // follows the storage policy and is never inferred from the old iteration
+    ASSERT_EQ(registry.storage<test::pointer_stable>().size(), size);
+
+    std::array<entt::entity, fresh> added{};
+
+    for(std::size_t pos{}; pos < fresh; ++pos) {
+        added[pos] = registry.create();
+        registry.emplace<test::pointer_stable>(added[pos], static_cast<int>(100 + pos));
+    }
+
+    std::array<std::size_t, 100u + fresh> again{};
+
+    for(auto [entt, effect]: registry.view<test::pointer_stable>().each()) {
+        ASSERT_NE(entt, entt::tombstone);
+        ++again[static_cast<std::size_t>(static_cast<int>(effect))];
+    }
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        ASSERT_EQ(again[pos], ((pos % 2u) != 0u) ? 1u : 0u);
+    }
+
+    for(std::size_t pos{}; pos < fresh; ++pos) {
+        ASSERT_EQ(again[100u + pos], 1u);
+        ASSERT_TRUE(registry.all_of<test::pointer_stable>(added[pos]));
+        ASSERT_EQ(static_cast<std::size_t>(static_cast<int>(registry.get<test::pointer_stable>(added[pos]))), 100u + pos);
+    }
+}
+
 TEST_F(Registry, EraseIf) {
     using namespace entt::literals;
 

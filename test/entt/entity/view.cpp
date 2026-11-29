@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <iterator>
 #include <tuple>
 #include <utility>
@@ -447,6 +448,69 @@ TEST(ViewSingleStorage, StableType) {
 
     ASSERT_EQ(view.size_hint(), 0u);
     ASSERT_EQ(view->size(), 0u);
+}
+
+TEST(ViewSingleStorage, ResolveEffectsWithHoles) {
+    entt::storage<test::pointer_stable> storage{};
+    const entt::basic_view view{storage};
+
+    constexpr std::size_t size = 6u;
+    constexpr std::size_t fresh = 2u;
+    std::array<entt::entity, size> entity{};
+    std::array<std::size_t, size> resolved{};
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        entity[pos] = entt::entity{static_cast<entt::id_type>(pos)};
+        storage.emplace(entity[pos], static_cast<int>(pos));
+    }
+
+    // a forward pass over stable storage hides tombstones and it is allowed to
+    // erase the effect currently returned by the iterator
+    for(auto entt: view) {
+        ASSERT_NE(entt, entt::tombstone);
+        const auto value = static_cast<std::size_t>(static_cast<int>(std::get<0>(view.get(entt))));
+        ++resolved[value];
+
+        if((value % 2u) == 0u) {
+            storage.erase(entt);
+        }
+    }
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        ASSERT_EQ(resolved[pos], 1u);
+        ASSERT_EQ(view.contains(entity[pos]), (pos % 2u) != 0u);
+    }
+
+    ASSERT_EQ(storage.size(), size);
+    ASSERT_EQ(view.size_hint(), size);
+    ASSERT_EQ(std::distance(view.begin(), view.end()), static_cast<std::ptrdiff_t>(size / 2u));
+
+    // effects spawned before the next pass may reuse the holes. Their position
+    // is not derived from the old pass, only their visibility is part of the
+    // contract of the storage
+    std::array<entt::entity, fresh> added{};
+
+    for(std::size_t pos{}; pos < fresh; ++pos) {
+        added[pos] = entt::entity{static_cast<entt::id_type>(size + pos)};
+        storage.emplace(added[pos], static_cast<int>(100 + pos));
+    }
+
+    std::array<std::size_t, 100u + fresh> again{};
+
+    for(auto entt: view) {
+        ASSERT_NE(entt, entt::tombstone);
+        ++again[static_cast<std::size_t>(static_cast<int>(std::get<0>(view.get(entt))))];
+    }
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        ASSERT_EQ(again[pos], ((pos % 2u) != 0u) ? 1u : 0u);
+    }
+
+    for(std::size_t pos{}; pos < fresh; ++pos) {
+        ASSERT_EQ(again[100u + pos], 1u);
+        ASSERT_TRUE(view.contains(added[pos]));
+        ASSERT_EQ(static_cast<std::size_t>(static_cast<int>(std::get<0>(view.get(added[pos])))), 100u + pos);
+    }
 }
 
 TEST(ViewSingleStorage, Storage) {

@@ -1746,6 +1746,144 @@ TYPED_TEST(Storage, ReferencesGuaranteed) {
     ASSERT_EQ(pool.get(entity_type{1}), value_type{3});
 }
 
+TYPED_TEST(Storage, ResolveEffectsDuringIteration) {
+    using value_type = TestFixture::type;
+    using entity_type = TestFixture::my_entity;
+    using traits_type = entt::component_traits<value_type, entity_type>;
+
+    entt::basic_storage<value_type, entity_type> pool;
+    entt::basic_sparse_set<entity_type> &base = pool;
+
+    constexpr std::size_t size = 12u;
+    std::array<entity_type, size> entity{};
+    std::array<std::size_t, size> resolved{};
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        entity[pos] = entity_type{static_cast<entt::id_type>(pos)};
+        pool.emplace(entity[pos], static_cast<int>(pos));
+    }
+
+    // forward sweep: resolving an effect and erasing it on the spot is allowed
+    // for the effect currently returned by the iterator
+    for(auto it = base.begin(); it != base.end(); ++it) {
+        if(const auto entt = *it; entt != entt::tombstone) {
+            const auto value = static_cast<std::size_t>(static_cast<int>(pool.get(entt)));
+            ++resolved[value];
+
+            if((value % 2u) == 0u) {
+                pool.erase(entt);
+            }
+        }
+    }
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        ASSERT_EQ(resolved[pos], 1u);
+        ASSERT_EQ(pool.contains(entity[pos]), (pos % 2u) != 0u);
+
+        if(pool.contains(entity[pos])) {
+            ASSERT_EQ(static_cast<std::size_t>(static_cast<int>(pool.get(entity[pos]))), pos);
+            ASSERT_EQ(pool.data()[pool.index(entity[pos])], entity[pos]);
+        }
+    }
+
+    // stable storage keeps the position of survivors and leaves tombstones
+    if constexpr(traits_type::in_place_delete) {
+        ASSERT_EQ(pool.size(), size);
+
+        for(std::size_t pos{}; pos < size; pos += 2u) {
+            ASSERT_TRUE(pool.data()[pos] == entt::tombstone);
+        }
+    } else {
+        ASSERT_EQ(pool.size(), size / 2u);
+    }
+
+    // a new pass starts from a brand new iterator and resolves survivors once
+    std::array<std::size_t, size> again{};
+
+    for(auto [entt, elem]: pool.each()) {
+        if(entt != entt::tombstone) {
+            ++again[static_cast<std::size_t>(static_cast<int>(elem))];
+        }
+    }
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        ASSERT_EQ(again[pos], ((pos % 2u) != 0u) ? 1u : 0u);
+    }
+}
+
+TYPED_TEST(Storage, ResolveEffectsBetweenIterations) {
+    using value_type = TestFixture::type;
+    using entity_type = TestFixture::my_entity;
+    using traits_type = entt::component_traits<value_type, entity_type>;
+
+    entt::basic_storage<value_type, entity_type> pool;
+    entt::basic_sparse_set<entity_type> &base = pool;
+
+    constexpr std::size_t size = 8u;
+    constexpr std::size_t fresh = 3u;
+    std::array<entity_type, size> entity{};
+    std::array<std::size_t, size> resolved{};
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        entity[pos] = entity_type{static_cast<entt::id_type>(pos)};
+        pool.emplace(entity[pos], static_cast<int>(pos));
+    }
+
+    for(auto it = base.begin(); it != base.end(); ++it) {
+        if(const auto entt = *it; entt != entt::tombstone) {
+            const auto value = static_cast<std::size_t>(static_cast<int>(pool.get(entt)));
+            ++resolved[value];
+
+            if((value % 2u) == 0u) {
+                pool.erase(entt);
+            }
+        }
+    }
+
+    // effects added before the next pass follow the storage policy: stable
+    // storage recycles the holes left behind. Their position is never inferred
+    // from the now invalid iterator
+    std::array<entity_type, fresh> added{};
+
+    for(std::size_t pos{}; pos < fresh; ++pos) {
+        added[pos] = entity_type{static_cast<entt::id_type>(size + pos)};
+        pool.emplace(added[pos], static_cast<int>(size + pos));
+    }
+
+    std::array<std::size_t, size + fresh> again{};
+
+    for(auto [entt, elem]: pool.each()) {
+        if(entt != entt::tombstone) {
+            ++again[static_cast<std::size_t>(static_cast<int>(elem))];
+        }
+    }
+
+    for(std::size_t pos{}; pos < size; ++pos) {
+        ASSERT_EQ(again[pos], ((pos % 2u) != 0u) ? 1u : 0u);
+    }
+
+    for(std::size_t pos{}; pos < fresh; ++pos) {
+        ASSERT_EQ(again[size + pos], 1u);
+        ASSERT_TRUE(pool.contains(added[pos]));
+        ASSERT_EQ(static_cast<std::size_t>(static_cast<int>(pool.get(added[pos]))), size + pos);
+        ASSERT_EQ(pool.data()[pool.index(added[pos])], added[pos]);
+    }
+
+    if constexpr(traits_type::in_place_delete) {
+        // erased effects leave holes and added effects fill some of them
+        std::size_t tombstones{};
+        ASSERT_EQ(pool.size(), size);
+
+        for(std::size_t pos{}; pos < pool.size(); ++pos) {
+            tombstones += static_cast<std::size_t>(pool.data()[pos] == entt::tombstone);
+        }
+
+        ASSERT_EQ(tombstones, (size / 2u) - fresh);
+    } else {
+        ASSERT_EQ(pool.size(), (size / 2u) + fresh);
+    }
+}
+
 TEST(Storage, UpdateFromDestructor) {
     using entity_type = StorageBase::my_entity;
 
