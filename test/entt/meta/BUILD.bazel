@@ -12,6 +12,7 @@ _TESTS = [
     "meta_custom",
     "meta_data",
     "meta_dereference",
+    "meta_enum_migration",
     "meta_factory",
     "meta_func",
     "meta_handle",

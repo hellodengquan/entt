@@ -331,6 +331,7 @@ SETUP_BASIC_TEST(
         entt/meta/meta_custom.cpp
         entt/meta/meta_data.cpp
         entt/meta/meta_dereference.cpp
+        entt/meta/meta_enum_migration.cpp
         entt/meta/meta_factory.cpp
         entt/meta/meta_func.cpp
         entt/meta/meta_handle.cpp
