@@ -1036,6 +1036,59 @@ public:
         return it;
     }
 
+    /**
+     * @brief Reorders the first @p length entities of an input range into the
+     * leading live slots of the packed array, looking them up by identifier.
+     *
+     * The input entities are moved to the beginning of the set, in the order
+     * they have in the input range and carrying their components with them.
+     * Every other entity keeps its relative order and is pushed after them.<br/>
+     * The elements are looked up by identifier, therefore the routine stays
+     * correct even when the rows of the different storage classes aren't
+     * aligned, and it never displaces an entity that isn't part of the range.
+     * Tombstones are left in place. It's used to keep the rows of different
+     * storage classes aligned for a subset of entities, for example the members
+     * of an owning group, which are stored in a prefix of their pools.
+     *
+     * @tparam It Type of random access iterator, dereferencing to an entity.
+     * @param first An iterator to the first element of the range of entities.
+     * @param length Number of elements to consume from the input range.
+     * @return An iterator to the first slot of the reordered region.
+     */
+    template<typename It>
+    iterator reorder_as(It first, const size_type length) {
+        // live slot currently being filled, tombstones are skipped
+        size_type slot = 0;
+
+        for(size_type i{}; i < length; ++i) {
+            const auto wanted = first[static_cast<difference_type>(i)];
+
+            if((wanted != tombstone) && contains(wanted)) {
+                while(packed[slot] == tombstone) {
+                    ++slot;
+                }
+
+                // bubble the wanted entity left over the live entities that
+                // currently occupy its slot, so the others only shift right and
+                // preserve their relative order; tombstones are never crossed
+                for(auto pos = index(wanted); pos > slot;) {
+                    auto previous = pos - 1u;
+
+                    while(packed[previous] == tombstone) {
+                        --previous;
+                    }
+
+                    swap_elements(packed[previous], packed[pos]);
+                    pos = previous;
+                }
+
+                ++slot;
+            }
+        }
+
+        return begin();
+    }
+
     /*! @brief Clears a sparse set. */
     void clear() {
         pop_all();

@@ -4,6 +4,7 @@
 #include <functional>
 #include <tuple>
 #include <utility>
+#include <vector>
 #include <gtest/gtest.h>
 #include <entt/entity/entity.hpp>
 #include <entt/entity/group.hpp>
@@ -1132,6 +1133,68 @@ TEST(GroupOwning, SortWithExclusionList) {
     ASSERT_EQ(group.get<0>(entity[4]), value[4]);
 
     ASSERT_FALSE(group.contains(entity[2]));
+}
+
+TEST(GroupOwning, SortConfinedToMembersKeepsOutsiderOrder) {
+    entt::registry registry;
+    auto group = registry.group<test::boxed_int>(entt::get<char>);
+
+    std::array<entt::entity, 6u> entity{};
+    registry.create(entity.begin(), entity.end());
+
+    // even indices are members of the group, odd indices only have the observed
+    // component, so they are interleaved with the members but never drawn
+    for(std::size_t pos{}; pos < entity.size(); ++pos) {
+        if((pos % 2u) == 0u) {
+            registry.emplace<test::boxed_int>(entity[pos], static_cast<int>(pos));
+            registry.emplace<char>(entity[pos], static_cast<char>('a' + pos));
+        } else {
+            registry.emplace<char>(entity[pos], static_cast<char>('a' + pos));
+        }
+    }
+
+    const auto &observed = *group.storage<char>();
+    const auto &owned = *group.storage<test::boxed_int>();
+
+    // snapshot the storage order of the entities that aren't part of the group
+    std::vector<entt::entity> outsiders;
+
+    for(std::size_t pos{}; pos < observed.size(); ++pos) {
+        if(const auto curr = observed.data()[pos]; !group.contains(curr)) {
+            outsiders.push_back(curr);
+        }
+    }
+
+    // reverse the order of the members only
+    group.sort<test::boxed_int>([](const auto &lhs, const auto &rhs) {
+        return lhs.value > rhs.value;
+    });
+
+    const auto length = group.size();
+
+    // the leading rows of the owned and the observed storage list the same
+    // entities in the same order, all of them members of the group
+    for(std::size_t pos{}; pos < length; ++pos) {
+        ASSERT_EQ(owned.data()[pos], observed.data()[pos]);
+        ASSERT_TRUE(group.contains(observed.data()[pos]));
+    }
+
+    // observed components keep following their own entities
+    for(const auto curr: entity) {
+        if(group.contains(curr)) {
+            ASSERT_EQ(registry.get<char>(curr), static_cast<char>('a' + entt::to_integral(curr)));
+        }
+    }
+
+    // entities outside the group keep their relative storage order and are all
+    // placed after the rows that belong to the group
+    std::vector<entt::entity> result;
+
+    for(auto pos = length; pos < observed.size(); ++pos) {
+        result.push_back(observed.data()[pos]);
+    }
+
+    ASSERT_EQ(result, outsiders);
 }
 
 TEST(GroupOwning, IndexRebuiltOnDestroy) {

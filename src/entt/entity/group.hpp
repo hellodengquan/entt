@@ -1032,12 +1032,21 @@ public:
             storage<0>()->sort_n(descriptor->length(), stl::move(comp), stl::move(algo), stl::forward<Args>(args)...);
         }
 
-        auto cb = [this](auto *head, auto *...other) {
-            for(auto next = descriptor->length(); next; --next) {
-                const auto pos = next - 1;
-                [[maybe_unused]] const auto entt = head->data()[pos];
-                (other->swap_elements(other->data()[pos], entt), ...);
-            }
+        // Reorder every owned/observed pool so that its rows follow the
+        // entities of the (already sorted) leading pool. reorder_as locates the
+        // shared entities by identifier and moves their elements with them,
+        // therefore the same row in different pools always belongs to the same
+        // entity and observed components stay tied to their entities. Entities
+        // that aren't part of the group are never part of the range and their
+        // relative storage order is left untouched, since the reordering is
+        // effectively confined to the entities that take part in the group.
+        const auto length = descriptor->length();
+
+        auto cb = [length](auto *head, auto *...other) {
+            // the members of the group occupy the first length packed positions
+            // of the leading pool, already in the desired (forward) order
+            const auto *members = head->data();
+            (other->reorder_as(members, length), ...);
         };
 
         stl::apply(cb, cpools);
