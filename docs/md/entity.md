@@ -1230,6 +1230,32 @@ the snapshot class, named pools are supported too:
 loader.get<a_component>(input, "other"_hs);
 ```
 
+While restoring a component, the loader can also update the references it holds
+to other entities. To this end, the members of interest are declared along with
+the component, either as template parameters or as function arguments:
+
+```cpp
+// which members of a_component contain references to entities
+loader.get<a_component, &a_component::parent, &a_component::children>(input);
+
+// the same, with the identifiers declared as function arguments
+loader.get<a_component>(input, &a_component::parent, &a_component::children);
+```
+
+A declared member can either be a data member of type `entity_type` or a
+container of such values, including associative containers whose elements are
+entities. In both cases, each reference is replaced with its local counterpart,
+as returned by `map`.<br/>
+References to entities that the loader does not know about become the null
+entity. Therefore, they never end up pointing to a pre-existing local entity
+only because the two share the same numeric identifier. Likewise, a member
+declared for a type other than the one being restored is simply ignored, which
+makes it possible to reuse the same list of members for several components.
+
+Loading the same source more than once keeps the mapping up to date: local
+counterparts are reused rather than duplicated, so new data replace the previous
+one rather than leaving stale references behind.
+
 Finally, the `orphans` member function releases the entities that have no
 components after a restore, if any.
 

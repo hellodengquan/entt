@@ -318,33 +318,46 @@ class basic_continuous_loader {
     template<typename Container>
     auto update(int, Container &container) -> decltype(typename Container::mapped_type{}, void()) {
         // map like container
-        Container other;
+        using first_type = stl::remove_const_t<typename stl::decay_t<decltype(*container.begin())>::first_type>;
+        using second_type = typename stl::decay_t<decltype(*container.begin())>::second_type;
 
-        for(auto &&pair: container) {
-            using first_type = stl::remove_const_t<typename stl::decay_t<decltype(pair)>::first_type>;
-            using second_type = stl::decay_t<decltype(pair)>::second_type;
+        if constexpr(stl::is_same_v<first_type, entity_type> || stl::is_same_v<second_type, entity_type>) {
+            Container other;
 
-            if constexpr(stl::is_same_v<first_type, entity_type> && stl::is_same_v<second_type, entity_type>) {
-                other.emplace(map(pair.first), map(pair.second));
-            } else if constexpr(stl::is_same_v<first_type, entity_type>) {
-                other.emplace(map(pair.first), stl::move(pair.second));
-            } else {
-                static_assert(stl::is_same_v<second_type, entity_type>, "Neither the key nor the value are of entity type");
-                other.emplace(stl::move(pair.first), map(pair.second));
+            for(auto &&pair: container) {
+                if constexpr(stl::is_same_v<first_type, entity_type> && stl::is_same_v<second_type, entity_type>) {
+                    other.emplace(map(pair.first), map(pair.second));
+                } else if constexpr(stl::is_same_v<first_type, entity_type>) {
+                    other.emplace(map(pair.first), stl::move(pair.second));
+                } else {
+                    other.emplace(stl::move(pair.first), map(pair.second));
+                }
             }
-        }
 
-        using stl::swap;
-        swap(container, other);
+            using stl::swap;
+            swap(container, other);
+        }
     }
 
     template<typename Container>
     auto update(char, Container &container) -> decltype(typename Container::value_type{}, void()) {
         // vector like container
-        static_assert(stl::is_same_v<typename Container::value_type, entity_type>, "Invalid value type");
+        if constexpr(stl::is_same_v<typename Container::value_type, entity_type>) {
+            if constexpr(requires { *container.begin() = entity_type{}; }) {
+                for(auto &&entt: container) {
+                    entt = map(entt);
+                }
+            } else {
+                // containers whose elements are not assignable, such as sets
+                Container other{};
 
-        for(auto &&entt: container) {
-            entt = map(entt);
+                for(auto &&entt: container) {
+                    other.insert(map(entt));
+                }
+
+                using stl::swap;
+                swap(container, other);
+            }
         }
     }
 
@@ -354,10 +367,64 @@ class basic_continuous_loader {
             return;
         } else if constexpr(stl::is_same_v<Member, entity_type>) {
             instance.*member = map(instance.*member);
-        } else {
+        } else if constexpr(requires { update(0, instance.*member); }) {
             // maybe a container? let's try...
             update(0, instance.*member);
         }
+    }
+
+    template<typename Type, typename Archive, typename... Member>
+    basic_continuous_loader &load([[maybe_unused]] Archive &archive, const id_type id, [[maybe_unused]] Member... member) {
+        auto &storage = reg->template storage<Type>(id);
+        typename traits_type::entity_type length{};
+        entity_type entt{null};
+
+        archive(length);
+
+        if constexpr(stl::is_same_v<Type, entity_type>) {
+            typename traits_type::entity_type in_use{};
+
+            storage.reserve(length);
+            archive(in_use);
+
+            for(stl::size_t pos{}; pos < in_use; ++pos) {
+                archive(entt);
+                restore(entt);
+            }
+
+            for(stl::size_t pos = in_use; pos < length; ++pos) {
+                archive(entt);
+
+                if(const auto entity = to_entity(entt); remloc.contains(entity)) {
+                    if(reg->valid(remloc[entity].second)) {
+                        reg->destroy(remloc[entity].second);
+                    }
+
+                    remloc.erase(entity);
+                }
+            }
+        } else {
+            for(auto &&ref: remloc) {
+                storage.remove(ref.second.second);
+            }
+
+            while(length--) {
+                if(archive(entt); entt != null) {
+                    restore(entt);
+
+                    if constexpr(stl::tuple_size_v<decltype(storage.get_as_tuple({}))> == 0u) {
+                        storage.emplace(map(entt));
+                    } else {
+                        Type elem{};
+                        archive(elem);
+                        (update(elem, member), ...);
+                        storage.emplace(map(entt), stl::move(elem));
+                    }
+                }
+            }
+        }
+
+        return *this;
     }
 
 public:
@@ -404,62 +471,52 @@ public:
      * their local counterpart.
      *
      * @tparam Type Type of elements to restore.
+     * @tparam Member Optional members to update with their local counterparts.
      * @tparam Archive Type of input archive.
      * @param archive A valid reference to an input archive.
      * @param id Optional name used to map the storage within the registry.
      * @return A valid loader to continue restoring data.
      */
-    template<typename Type, typename Archive>
+    template<typename Type, auto... Member, typename Archive>
     basic_continuous_loader &get(Archive &archive, const id_type id = type_hash<Type>::value()) {
-        auto &storage = reg->template storage<Type>(id);
-        typename traits_type::entity_type length{};
-        entity_type entt{null};
+        static_assert((stl::is_same_v<member_class_t<decltype(Member)>, Type> && ...), "Wrong class type");
+        return load<Type>(archive, id, Member...);
+    }
 
-        archive(length);
+    /**
+     * @copybrief get
+     *
+     * This overload accepts the members to update as function arguments rather
+     * than as template parameters.
+     *
+     * @tparam Type Type of elements to restore.
+     * @tparam Member Types of members to update with their local counterparts.
+     * @tparam Archive Type of input archive.
+     * @param archive A valid reference to an input archive.
+     * @param member Members to update with their local counterparts.
+     * @return A valid loader to continue restoring data.
+     */
+    template<typename Type, typename Archive, typename... Member>
+    requires(sizeof...(Member) != 0u)
+    basic_continuous_loader &get(Archive &archive, Member Type::*...member) {
+        return load<Type>(archive, type_hash<Type>::value(), member...);
+    }
 
-        if constexpr(stl::is_same_v<Type, entity_type>) {
-            typename traits_type::entity_type in_use{};
-
-            storage.reserve(length);
-            archive(in_use);
-
-            for(stl::size_t pos{}; pos < in_use; ++pos) {
-                archive(entt);
-                restore(entt);
-            }
-
-            for(stl::size_t pos = in_use; pos < length; ++pos) {
-                archive(entt);
-
-                if(const auto entity = to_entity(entt); remloc.contains(entity)) {
-                    if(reg->valid(remloc[entity].second)) {
-                        reg->destroy(remloc[entity].second);
-                    }
-
-                    remloc.erase(entity);
-                }
-            }
-        } else {
-            for(auto &&ref: remloc) {
-                storage.remove(ref.second.second);
-            }
-
-            while(length--) {
-                if(archive(entt); entt != null) {
-                    restore(entt);
-
-                    if constexpr(stl::tuple_size_v<decltype(storage.get_as_tuple({}))> == 0u) {
-                        storage.emplace(map(entt));
-                    } else {
-                        Type elem{};
-                        archive(elem);
-                        storage.emplace(map(entt), stl::move(elem));
-                    }
-                }
-            }
-        }
-
-        return *this;
+    /**
+     * @copydoc get
+     *
+     * @tparam Type Type of elements to restore.
+     * @tparam Member Types of members to update with their local counterparts.
+     * @tparam Archive Type of input archive.
+     * @param archive A valid reference to an input archive.
+     * @param id Name used to map the storage within the registry.
+     * @param member Members to update with their local counterparts.
+     * @return A valid loader to continue restoring data.
+     */
+    template<typename Type, typename Archive, typename... Member>
+    requires(sizeof...(Member) != 0u)
+    basic_continuous_loader &get(Archive &archive, const id_type id, Member Type::*...member) {
+        return load<Type>(archive, id, member...);
     }
 
     /**

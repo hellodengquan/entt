@@ -1,5 +1,7 @@
 #include <array>
 #include <iterator>
+#include <map>
+#include <set>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -996,4 +998,207 @@ TEST_F(BasicContinuousLoader, Orphans) {
 
     ASSERT_TRUE(registry.valid(loader.map(entity[0u])));
     ASSERT_FALSE(registry.valid(loader.map(entity[1u])));
+}
+
+namespace {
+
+// A component that declares which of its members refer to other entities,
+// either directly or through a collection. The loader is meant to translate
+// these references from the source registry to the destination one.
+struct relation {
+    entt::entity parent{entt::null};
+    std::vector<entt::entity> children{};
+    std::set<entt::entity> friends{};
+    std::map<entt::entity, int> weights{};
+    std::map<int, entt::entity> reverse{};
+    std::map<entt::entity, entt::entity> pairs{};
+};
+
+// Both a member of an unrelated type and an ordinary value are declared too in
+// order to show that they are silently ignored by the loader.
+struct mixed {
+    entt::entity self{entt::null};
+    int value{};
+};
+
+} // namespace
+
+TEST_F(BasicContinuousLoader, GetTypeWithMembers) {
+    using traits_type = entt::entt_traits<entt::entity>;
+
+    entt::registry registry;
+    entt::basic_continuous_loader loader{registry};
+    const auto &storage = registry.storage<relation>();
+
+    std::vector<entt::any> data{};
+    auto archive = [&data, pos = 0u](auto &elem) mutable { elem = entt::any_cast<std::remove_reference_t<decltype(elem)>>(data[pos++]); };
+    const std::array entity{traits_type::construct(0u, 0u), traits_type::construct(1u, 0u), traits_type::construct(2u, 0u)};
+
+    relation value{};
+    value.parent = entity[0u];
+    value.children = {entity[1u], entity[2u]};
+    value.friends = {entity[0u], entity[2u]};
+    value.weights = {{entity[1u], 1}};
+    value.reverse = {{2, entity[2u]}};
+    value.pairs = {{entity[0u], entity[1u]}};
+
+    data.emplace_back(static_cast<traits_type::entity_type>(3u));
+    data.emplace_back(static_cast<traits_type::entity_type>(3u));
+    data.emplace_back(entity[0u]);
+    data.emplace_back(entity[1u]);
+    data.emplace_back(entity[2u]);
+
+    data.emplace_back(static_cast<traits_type::entity_type>(1u));
+    data.emplace_back(entity[1u]);
+    data.emplace_back(value);
+
+    loader.get<entt::entity>(archive);
+    loader.get<relation>(
+        archive,
+        &relation::parent,
+        &relation::children,
+        &relation::friends,
+        &relation::weights,
+        &relation::reverse,
+        &relation::pairs);
+
+    ASSERT_TRUE(storage.contains(loader.map(entity[1u])));
+
+    const auto &elem = storage.get(loader.map(entity[1u]));
+    const auto l0 = loader.map(entity[0u]);
+    const auto l1 = loader.map(entity[1u]);
+    const auto l2 = loader.map(entity[2u]);
+
+    ASSERT_EQ(elem.parent, l0);
+    ASSERT_EQ(elem.children, (std::vector<entt::entity>{l1, l2}));
+    ASSERT_EQ(elem.friends, (std::set<entt::entity>{l0, l2}));
+    ASSERT_EQ(elem.weights.at(l1), 1);
+    ASSERT_EQ(elem.reverse.at(2), l2);
+    ASSERT_EQ(elem.pairs.at(l0), l1);
+}
+
+TEST_F(BasicContinuousLoader, GetTypeWithMembersTemplateForm) {
+    using traits_type = entt::entt_traits<entt::entity>;
+
+    entt::registry registry;
+    entt::basic_continuous_loader loader{registry};
+    const auto &storage = registry.storage<relation>();
+
+    std::vector<entt::any> data{};
+    auto archive = [&data, pos = 0u](auto &elem) mutable { elem = entt::any_cast<std::remove_reference_t<decltype(elem)>>(data[pos++]); };
+    const std::array entity{traits_type::construct(0u, 1u), traits_type::construct(1u, 1u)};
+
+    relation value{};
+    value.parent = entity[0u];
+    value.children = {entity[1u]};
+
+    data.emplace_back(static_cast<traits_type::entity_type>(2u));
+    data.emplace_back(static_cast<traits_type::entity_type>(2u));
+    data.emplace_back(entity[0u]);
+    data.emplace_back(entity[1u]);
+
+    data.emplace_back(static_cast<traits_type::entity_type>(1u));
+    data.emplace_back(entity[1u]);
+    data.emplace_back(value);
+
+    loader.get<entt::entity>(archive);
+    loader.get<relation, &relation::parent, &relation::children>(archive);
+
+    const auto &elem = storage.get(loader.map(entity[1u]));
+
+    ASSERT_EQ(elem.parent, loader.map(entity[0u]));
+    ASSERT_EQ(elem.children, (std::vector<entt::entity>{loader.map(entity[1u])}));
+}
+
+TEST_F(BasicContinuousLoader, GetTypeWithMembersUnknownTarget) {
+    // A reference to an entity that the loader does not know about must not be
+    // mistaken for a local entity that happens to share its numeric identifier.
+    // It becomes the null entity instead, so that a local team is never linked
+    // by accident to an imported element that was never part of the snapshot.
+    using traits_type = entt::entt_traits<entt::entity>;
+
+    entt::registry registry;
+    entt::basic_continuous_loader loader{registry};
+    const auto &storage = registry.storage<mixed>();
+
+    std::vector<entt::any> data{};
+    auto archive = [&data, pos = 0u](auto &elem) mutable { elem = entt::any_cast<std::remove_reference_t<decltype(elem)>>(data[pos++]); };
+
+    const auto known = traits_type::construct(0u, 0u);
+    const auto unknown = traits_type::construct(7u, 0u);
+
+    // the local world already owns an entity with the numeric identifier that
+    // the unseen remote target happens to use as well
+    entt::entity local{entt::null};
+
+    while(traits_type::to_entity(local = registry.create()) != 7u) {}
+
+    ASSERT_EQ(static_cast<traits_type::entity_type>(traits_type::to_entity(local)), 7u);
+
+    mixed value{};
+    value.self = unknown;
+    value.value = 42;
+
+    data.emplace_back(static_cast<traits_type::entity_type>(1u));
+    data.emplace_back(known);
+    data.emplace_back(value);
+
+    loader.get<mixed>(archive, &mixed::self);
+
+    const auto mapped = loader.map(known);
+
+    ASSERT_TRUE(loader.contains(known));
+    ASSERT_FALSE(loader.contains(unknown));
+    ASSERT_TRUE(registry.valid(mapped));
+    ASSERT_TRUE(storage.contains(mapped));
+    ASSERT_EQ(registry.get<mixed>(mapped).value, 42);
+
+    // the local entity with the same numeric identifier is left untouched and
+    // the reference is not resolved to it
+    ASSERT_TRUE(registry.valid(local));
+    ASSERT_NE(registry.get<mixed>(mapped).self, local);
+    ASSERT_EQ(registry.get<mixed>(mapped).self, static_cast<entt::entity>(entt::null));
+}
+
+TEST_F(BasicContinuousLoader, GetTypeWithMembersUpdate) {
+    // Loading the same remote entity twice must update the previous mapping
+    // rather than leaving stale references behind.
+    using traits_type = entt::entt_traits<entt::entity>;
+
+    entt::registry registry;
+    entt::basic_continuous_loader loader{registry};
+    const auto &storage = registry.storage<mixed>();
+
+    std::vector<entt::any> data{};
+    auto archive = [&data, pos = 0u](auto &elem) mutable { elem = entt::any_cast<std::remove_reference_t<decltype(elem)>>(data[pos++]); };
+    const std::array entity{traits_type::construct(0u, 0u), traits_type::construct(1u, 0u)};
+
+    mixed first{entity[1u], 1};
+    mixed second{entity[0u], 2};
+
+    data.emplace_back(static_cast<traits_type::entity_type>(2u));
+    data.emplace_back(static_cast<traits_type::entity_type>(2u));
+    data.emplace_back(entity[0u]);
+    data.emplace_back(entity[1u]);
+
+    data.emplace_back(static_cast<traits_type::entity_type>(1u));
+    data.emplace_back(entity[0u]);
+    data.emplace_back(first);
+
+    loader.get<entt::entity>(archive);
+    loader.get<mixed>(archive, &mixed::self);
+
+    ASSERT_TRUE(storage.contains(loader.map(entity[0u])));
+    ASSERT_EQ(storage.get(loader.map(entity[0u])).self, loader.map(entity[1u]));
+    ASSERT_EQ(storage.get(loader.map(entity[0u])).value, 1);
+
+    data.emplace_back(static_cast<traits_type::entity_type>(1u));
+    data.emplace_back(entity[0u]);
+    data.emplace_back(second);
+
+    loader.get<mixed>(archive, &mixed::self);
+
+    ASSERT_TRUE(storage.contains(loader.map(entity[0u])));
+    ASSERT_EQ(storage.get(loader.map(entity[0u])).self, loader.map(entity[0u]));
+    ASSERT_EQ(storage.get(loader.map(entity[0u])).value, 2);
 }
